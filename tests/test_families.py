@@ -33,7 +33,7 @@ def png(size=(785, 700), gray=255):
 
 def item(preset='mini', variants=None, depth=1):
     diameter, length, _, _ = families.PRESETS[preset]
-    return {'preset': preset, 'settings': Settings(diameter=diameter, length=length, depth=depth, quality='draft').model_dump(), 'hole_diameter': 8, 'variants': variants or ['F']}
+    return {'preset': preset, 'settings': Settings(diameter=diameter, length=length, depth=depth, quality='draft').model_dump(), 'center_crop': False, 'pair_reliefs': False, 'hole_diameter': 8, 'variants': variants or ['F']}
 
 
 def submit(items=None, files=None, **config):
@@ -152,3 +152,131 @@ def test_replacing_source_does_not_duplicate_prefix_on_new_revision():
     job = submit(number=1, base_revision=1, files={'mini': ('A00001-MF_new.png', png(gray=128), 'image/png')}).json()
     assert job['state'] == 'complete'
     assert job['family']['items'][0]['outputs'][0]['stl'] == 'A00001-MF_new.stl'
+
+
+def test_crop_is_default_and_single_width_requires_explicit_opt_out():
+    config = item()
+    del config['center_crop']
+    assert families.FamilyItem.model_validate(config).center_crop is True
+    job = submit(items=[config], files={'mini': ('single.png', png(), 'image/png')}).json()
+    assert job['state'] == 'failed' and 'turn off Crop double-width artwork' in job['error']
+
+
+def test_crop_round_trip_keeps_original_and_uses_cropped_png_for_geometry(monkeypatch):
+    import numpy as np
+    from backend.imaging.segment import segment
+    source_image = Image.fromarray(np.tile((np.arange(2514) % 256).astype('uint8'), (1000, 1)))
+    stream = io.BytesIO(); source_image.save(stream, 'PNG'); source = stream.getvalue()
+    expected = source_image.crop((628, 0, 1885, 1000))
+    expected_stream = io.BytesIO(); expected.save(expected_stream, 'PNG')
+    expected_masks, _ = segment(expected_stream.getvalue(), 'roller', 30)
+    actual_build = families.roller.build
+    def checked_build(masks, settings):
+        assert np.array_equal(masks[0], expected_masks[0])
+        return actual_build(masks, settings)
+    monkeypatch.setattr(families.roller, 'build', checked_build)
+    config = item('standard', ['F', 'H']); config['center_crop'] = True
+    response = submit(items=[config], files={'standard': ('doubled.png', source, 'image/png')})
+    first = response.json()
+    assert first['state'] == 'complete', first
+    member = first['family']['items'][0]
+    assert member['center_crop'] is True
+    assert client.get(member['source_url']).content == source
+    for output in member['outputs']:
+        cropped = Image.open(io.BytesIO(client.get(output['png_url']).content))
+        assert cropped.size == (1257, 1000)
+        assert np.array_equal(np.array(cropped), np.array(expected))
+        metadata = client.get(output['json_url']).json()
+        assert metadata['processing']['crop_box'] == [628, 0, 1885, 1000]
+        assert metadata['original_sha256'] == hashlib.sha256(source).hexdigest()
+    config['settings']['depth'] = 1.2
+    second = submit(items=[config], number=1, base_revision=1).json()
+    assert second['state'] == 'complete', second
+    assert second['family']['items'][0]['center_crop'] is True
+    assert client.get(second['family']['items'][0]['source_url']).content == source
+    assert second['revision'] == 2
+
+
+def test_simple_ratio_upload_generates_canonical_png_and_reports_stretch():
+    source = png((2500, 1000), gray=128)
+    config = item('standard'); config['center_crop'] = True
+    job = submit(items=[config], files={'standard': ('easy-ratio.png', source, 'image/png')}).json()
+    assert job['state'] == 'complete', job
+    member = job['family']['items'][0]
+    assert client.get(member['source_url']).content == source
+    output = member['outputs'][0]
+    image = Image.open(io.BytesIO(client.get(output['png_url']).content))
+    assert image.size == (1257, 1000)
+    metadata = client.get(output['json_url']).json()
+    assert metadata['processing']['aspect_stretch_percent'] == pytest.approx(.56)
+    assert any('aspect-ratio adjustment 0.56%' in warning for warning in output['warnings'])
+
+
+def test_coloured_defects_are_saved_as_gray_and_original_is_retrievable():
+    image = Image.new('RGB', (785, 700), (128, 128, 128))
+    image.putpixel((400, 300), (255, 0, 0))
+    buffer = io.BytesIO(); image.save(buffer, 'PNG'); original = buffer.getvalue()
+    config = item(); config['settings']['tolerance'] = 0
+    job = submit(items=[config], files={'mini': ('colour-defect.png', original, 'image/png')}).json()
+    assert job['state'] == 'complete', job
+    member = job['family']['items'][0]
+    assert client.get(member['source_url']).content == original
+    processed = Image.open(io.BytesIO(client.get(member['outputs'][0]['png_url']).content))
+    assert processed.mode == 'L' and processed.getpixel((400, 300)) == 76
+    assert member['processing']['colored_pixels_converted'] == 1
+    assert any('converted 1 coloured pixels' in warning for warning in member['outputs'][0]['warnings'])
+    second = submit(items=[config], number=1, base_revision=1).json()
+    assert second['state'] == 'complete', second
+    assert client.get(second['family']['items'][0]['source_url']).content == original
+
+
+@pytest.mark.parametrize('body', ['F', 'H'])
+def test_both_reliefs_saved_together_with_opposite_surface_heights(body):
+    import numpy as np
+    import trimesh
+    image = Image.new('L', (785, 700), 255)
+    image.paste(0, (0, 350, 785, 700))
+    buffer = io.BytesIO(); image.save(buffer, 'PNG'); source = buffer.getvalue()
+    config = item(variants=[body]); del config['pair_reliefs']
+    config['settings']['smoothing'] = 0
+    job = submit(items=[config], files={'mini': ('bands.png', source, 'image/png')}).json()
+    assert job['state'] == 'complete', job
+    assert job['total'] == job['completed'] == 2
+    member = job['family']['items'][0]
+    assert member['pair_reliefs'] is True
+    assert {out['relief'] for out in member['outputs']} == {'embossed', 'debossed'}
+    for output in member['outputs']:
+        assert output['stl'] == f'A00001-M{body}_bands_{output["relief"]}.stl'
+        mesh = trimesh.load(io.BytesIO(client.get(output['stl_url']).content), file_type='stl', force='mesh')
+        assert mesh.is_watertight and mesh.body_count == 1
+        settings = client.get(output['json_url']).json()['settings']
+        assert settings['invert'] == (output['relief'] == 'debossed')
+        assert settings['bore'] == (8 if body == 'H' else 0)
+        for z, white in [(10, True), (60, False)]:
+            points = mesh.vertices[np.isclose(mesh.vertices[:, 2], z)]
+            radii = np.linalg.norm(points[:, :2], axis=1)
+            if body == 'H':
+                radii = radii[radii > 4.1]
+            assert len(radii) > 0
+            expected = 12.5 if (white != settings['invert']) else 11.5
+            assert radii == pytest.approx(expected, abs=.001)
+
+
+def test_manual_crop_position_is_restored_and_reused_from_original():
+    import numpy as np
+    image = Image.fromarray(np.tile((np.arange(1570) % 256).astype('uint8'), (700, 1)))
+    buffer = io.BytesIO(); image.save(buffer, 'PNG'); source = buffer.getvalue()
+    config = item(); config.update(center_crop=True, crop_position=.8)
+    first = submit(items=[config], files={'mini': ('pattern.png', source, 'image/png')}).json()
+    assert first['state'] == 'complete', first
+    restored = client.get('/api/families/A00001').json()['items'][0]
+    assert restored['crop_position'] == .8
+    assert restored['processing']['crop_box'] == [628, 0, 1413, 700]
+    config['crop_position'] = .2
+    second = submit(items=[config], number=1, base_revision=1).json()
+    assert second['state'] == 'complete', second
+    saved = second['family']['items'][0]
+    expected = np.asarray(image)[:, 157:942]
+    output = client.get(saved['outputs'][0]['png_url']).content
+    assert np.array_equal(np.asarray(Image.open(io.BytesIO(output))), expected)
+    assert client.get(saved['source_url']).content == source

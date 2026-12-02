@@ -41,7 +41,7 @@ def artwork_notes(data, settings, identity):
             if image.size != (width, height):
                 notes.append(f'{identity.preset.title()} artwork should be {width} × {height} px; uploaded {image.width} × {image.height}. The full image maps to the selected cylinder; no resizing or cropping of the source file is performed.')
         if image.mode != 'L' or 'transparency' in image.info:
-            notes.append('Project artwork specification requires an 8-bit grayscale L PNG without transparency. This input is accepted by the general importer but does not meet that file-format specification.')
+            notes.append('Roller geometry normalizes this input to 8-bit grayscale L luminance; transparent pixels below alpha 128 become white. The original source file is retained.')
     return notes
 
 

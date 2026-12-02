@@ -97,12 +97,10 @@ def test_grayscale_seam_and_transparency():
 
 
 def test_grayscale_colour_validation():
-    from backend.imaging.segment import InputError
     image = Image.new('RGB', (16, 16), (120, 128, 124))
-    masks, _ = segment(encoded(image), 'roller', 8)
-    assert masks[0][0, 0] == pytest.approx((255 - 124) / 255)
-    with pytest.raises(InputError, match='non-grayscale'):
-        segment(encoded(image), 'roller', 0)
+    for tolerance in [0, 8, 100]:
+        masks, _ = segment(encoded(image), 'roller', tolerance)
+        assert masks[0][0, 0] == pytest.approx((255 - 125) / 255)
 
 
 def test_bilinear_sampling_reproduces_linear_ramp_without_stairs():
