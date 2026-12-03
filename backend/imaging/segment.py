@@ -5,6 +5,7 @@ import io
 import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
+from .grayscale import grayscale_image
 
 
 class InputError(ValueError):
@@ -26,6 +27,12 @@ def segment(data, mode, tolerance):
             raise InputError('Please upload a PNG image.')
         if max(source.size) > 2048 or min(source.size) < 8:
             raise InputError('Image dimensions must be between 8 and 2048 pixels. Resize explicitly before uploading.')
+        if mode == 'roller':
+            grayscale, _ = grayscale_image(source)
+            gray = np.asarray(grayscale, dtype=float)
+            depth_fraction = (255 - gray) / 255
+            # Retain the existing RGB preview format, with three identical gray channels.
+            return [depth_fraction, 1 - depth_fraction], png_url(np.repeat(gray[:, :, None], 3, axis=2))
         rgba = np.array(source.convert('RGBA'))
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise InputError('Unable to read this PNG.') from exc
@@ -45,8 +52,8 @@ def segment(data, mode, tolerance):
         labels = np.argmin(distance, axis=2)
         invalid = (np.min(distance, axis=2) > tolerance) & visible
         # Antialiasing also blends adjacent ink colours. Accept an intermediate
-        # only where BOTH endpoint colours occur nearby; an isolated purple
-        # mark must still be reported as invalid.
+        # only where BOTH endpoint colours occur nearby. Remaining off-palette
+        # pixels are snapped to their closest permitted RGB colour below.
         raw_dist = np.max(np.abs(rgb[:, :, None, :] - palette[None, None, :, :]), axis=3)
         nearby = [cv2.dilate((raw_dist[:, :, i] <= tolerance).astype('uint8'), np.ones((7, 7), np.uint8)) > 0 for i in range(4)]
         for a in range(3):
@@ -60,24 +67,22 @@ def segment(data, mode, tolerance):
         white = np.max(np.abs(rgb - 255), axis=2) <= tolerance
         labels[white | ~visible] = 3
         invalid[white] = False
-    else:
-        gray = rgb.mean(axis=2)
-        invalid = (np.ptp(rgb, axis=2) > tolerance) & visible
-        gray[~visible] = 255
-        interpreted = np.repeat(np.rint(gray)[:, :, None], 3, axis=2).astype('uint8')
-        interpreted[invalid] = [255, 0, 255]
-        preview = png_url(interpreted)
         if invalid.any():
-            raise InputError(f'{int(invalid.sum())} non-grayscale pixels (highlighted magenta). Use grayscale artwork or adjust colour tolerance.', preview)
-        # Preserve continuous pixel intensity, rather than thresholding at gray.
-        # Index 0 is the fractional radial depth; binary artwork stays 0 or 1.
-        depth_fraction = (255 - gray) / 255
-        return [depth_fraction, 1 - depth_fraction], preview
+            # Euclidean RGB distance to the actual palette endpoints, not their
+            # antialias blend lines. Palette order breaks exact ties consistently:
+            # red, blue, green, white. Invisible pixels never participate.
+            pixels = rgb[invalid]
+            best_distance = np.full(len(pixels), np.inf)
+            nearest = np.zeros(len(pixels), dtype='uint8')
+            for index, color in enumerate(palette):
+                delta = pixels - color
+                squared = np.einsum('ij,ij->i', delta, delta)
+                closer = squared < best_distance
+                nearest[closer] = index
+                best_distance[closer] = squared[closer]
+            labels[invalid] = nearest
     interpreted = palette[labels].astype('uint8')
-    interpreted[invalid] = [255, 0, 255]
     preview = png_url(interpreted)
-    if invalid.any():
-        raise InputError(f'{int(invalid.sum())} invalid colour pixels (highlighted magenta). Use the mode palette or adjust tolerance.', preview)
     masks = [(labels == i).astype('uint8') for i in range(len(palette))]
     return masks, preview
 
@@ -106,7 +111,24 @@ def contours(mask):
                 holes.append(found[child][:, 0, :])
             child = hierarchy[0, child, 0]
         polygon = Polygon(contour[:, 0, :], holes)
-        if not polygon.is_valid or polygon.area <= 0:
-            raise InputError('A contour self-touches or has zero area. Separate diagonal-only pixel contacts or increase image resolution.')
+        # At corner contacts OpenCV can fold an exterior into a hole. Rebuild
+        # from ink runs instead: every pixel has an unambiguous filled footprint,
+        # including single-pixel strokes and holes touching the exterior.
+        if not polygon.is_valid:
+            return _pixel_contours(mask)
         shapes.append(polygon)
     return unary_union(shapes)
+
+
+def _pixel_contours(mask):
+    from shapely.geometry import box
+    from shapely.ops import unary_union
+
+    runs = []
+    for y, row in enumerate(mask):
+        edges = np.flatnonzero(np.diff(np.pad((row > 0).astype('int8'), 1)))
+        runs.extend(box(start - .5, y - .5, end - .5, y + .5)
+                    for start, end in zip(edges[::2], edges[1::2]))
+    # Match the quarter-pixel inset of the regular 2x contour trace. This
+    # separates zero-width corner contacts while retaining even one-pixel ink.
+    return unary_union(runs).buffer(-.25, join_style=2)

@@ -9,7 +9,7 @@ from .samples import cookie, encoded
 
 
 def make(kind='smile', **kwargs):
-    s = Settings(**kwargs)
+    s = Settings(mode='cookie', vents=False, chamfer_height=0, **kwargs)
     masks, _ = segment(encoded(cookie(kind)), 'cookie', s.tolerance)
     return build(masks, s)
 
@@ -22,7 +22,7 @@ def test_closed_connected_export(kind):
     assert restored.body_count == 1
     assert np.all(restored.area_faces > 1e-12)
     assert dimensions['cutting_width'] == pytest.approx(80)
-    assert restored.bounds[0, 2] == pytest.approx(-2)
+    assert restored.bounds[0, 2] == pytest.approx(-1)
     assert restored.bounds[1, 2] == pytest.approx(7)
     assert restored.extents[0] == pytest.approx(86, abs=.02)
     assert np.any(np.isclose(restored.vertices[:, 2], 5))
@@ -53,7 +53,7 @@ def test_vertical_ray_heights_and_frame():
     assert flat_z_at((84-128)*scale, -(88-128)*scale) == [-1, 5]
     assert flat_z_at(0, 0) == [-1, 0]
     assert flat_z_at(39.5, 0) == [-1, 7]
-    assert flat_z_at(41.5, 0) == [-2, 0]
+    assert flat_z_at(41.5, 0) == [-1, 0]
 
 
 @pytest.mark.parametrize('kind,match', [('open', 'open'), ('outside', 'outside')])
@@ -67,7 +67,7 @@ def test_size_by_height_and_custom_parameters():
     mesh, _, dimensions = make(size_axis='height', size=100, red_height=9, green_height=6, backing=1.4, frame_height=3, frame_offset=4)
     export_validated(mesh)
     assert dimensions['cutting_height'] == pytest.approx(100)
-    assert mesh.bounds[:, 2] == pytest.approx([-3, 9])
+    assert mesh.bounds[:, 2] == pytest.approx([-1.4, 9])
     assert mesh.extents[0] == pytest.approx(108, abs=.02)
 
 
@@ -77,10 +77,10 @@ def test_antialias_and_white_not_blue():
     export_validated(build(masks, Settings())[0])
 
 
-def test_invalid_colour_and_transparency():
+def test_invalid_colour_snaps_and_transparency_is_ignored():
     image = cookie(); image.putpixel((1, 1), (128, 0, 128))
-    with pytest.raises(InputError, match='invalid colour'):
-        segment(encoded(image), 'cookie', 30)
+    masks, _ = segment(encoded(image), 'cookie', 30)
+    assert masks[0][1, 1] == 1  # Equal RGB distance to red/blue: red wins the tie.
     transparent = cookie().convert('RGBA'); transparent.putpixel((0, 0), (0, 0, 255, 0))
     masks, _ = segment(encoded(transparent), 'cookie', 30)
     assert masks[1][0, 0] == 0
